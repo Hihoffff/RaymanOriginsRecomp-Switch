@@ -1,0 +1,126 @@
+From: hihoffff <hihoffff@example.invalid>
+Subject: [PATCH] Switch: trace save file position and lifetime
+
+Correlate reads, writes, seeks, closes and flush requests during save loading.
+
+---
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 2c3a852..1c7c3a0 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <rex/diag.h>
+ #include <rex/cvar.h>
++#include <rex/diag.h>
+ #include <rex/kernel/xam/private.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+@@ -275,6 +276,9 @@ u32 XamContentOpenFile_entry(u32 user_index, mapped_string root_name, mapped_str
+ 
+ u32 XamContentFlush_entry(mapped_string root_name, mapped_void overlapped_ptr) {
+   X_RESULT result = X_ERROR_SUCCESS;
++  if (REX_DIAG_ENABLED) {
++    REXKRNL_INFO("[save] XamContentFlush root='{}' (stub)", root_name.value());
++  }
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
+     return X_ERROR_IO_PENDING;
+@@ -286,6 +290,9 @@ u32 XamContentFlush_entry(mapped_string root_name, mapped_void overlapped_ptr) {
+ u32 XamContentClose_entry(mapped_string root_name, mapped_void overlapped_ptr) {
+   // Closes a previously opened root from XamContentCreate*.
+   auto result = REX_KERNEL_STATE()->content_manager()->CloseContent(root_name.value());
++  if (REX_DIAG_ENABLED) {
++    REXKRNL_INFO("[save] XamContentClose root='{}' -> {:#x}", root_name.value(), result);
++  }
+ 
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index 0b64b99..01a43bc 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -631,6 +631,15 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
+ u32 NtFlushBuffersFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {
+   auto result = X_STATUS_SUCCESS;
+ 
++  if (REX_DIAG_ENABLED) {
++    auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
++    if (file && (file->path().find("avegame") != std::string::npos ||
++                 file->path().find("AVEGAME") != std::string::npos)) {
++      REXKRNL_INFO("[save] NtFlushBuffersFile '{}' file={} handle={:#x} (stub)",
++                   file->path(), static_cast<const void*>(file.get()), (uint32_t)file_handle);
++    }
++  }
++
+   if (io_status_block_ptr) {
+     io_status_block_ptr->status = result;
+     io_status_block_ptr->information = 0;
+diff --git a/src/system/xfile.cpp b/src/system/xfile.cpp
+index d0ff283..dfe943e 100644
+--- a/src/system/xfile.cpp
++++ b/src/system/xfile.cpp
+@@ -35,7 +35,14 @@ XFile::XFile() : XObject(kObjectType) {
+   assert_not_null(async_event_);
+ }
+ 
++static bool SaveDiagPath(const std::string& p) {
++  return p.find("avegame") != std::string::npos || p.find("AVEGAME") != std::string::npos;
++}
++
+ XFile::~XFile() {
++  if (REX_DIAG_ENABLED && file_ && SaveDiagPath(path())) {
++    REXSYS_INFO("[save] close '{}' file={}", path(), static_cast<const void*>(this));
++  }
+   // TODO(benvanik): signal that the file is closing?
+   async_event_->Set();
+   file_->Destroy();
+@@ -48,6 +55,10 @@ uint64_t XFile::position() const {
+ 
+ void XFile::set_position(uint64_t value) {
+   std::lock_guard<std::mutex> lock(file_lock_);
++  if (REX_DIAG_ENABLED && file_ && SaveDiagPath(path())) {
++    REXSYS_INFO("[save] seek '{}' from={} to={} file={}", path(), position_, value,
++                static_cast<const void*>(this));
++  }
+   position_ = value;
+ }
+ 
+@@ -104,9 +115,6 @@ X_STATUS XFile::QueryDirectory(X_FILE_DIRECTORY_INFORMATION* out_info, size_t le
+ }
+ 
+ // DIAG(save): log I/O on save files with a hash of the data.
+-static bool SaveDiagPath(const std::string& p) {
+-  return p.find("avegame") != std::string::npos || p.find("AVEGAME") != std::string::npos;
+-}
+ static uint64_t SaveDiagHash(const uint8_t* d, size_t n) {
+   uint64_t h = 1469598103934665603ull;
+   for (size_t i = 0; i < n; ++i) h = (h ^ d[i]) * 1099511628211ull;
+@@ -122,11 +130,11 @@ X_STATUS XFile::Read(uint32_t buffer_guest_address, uint32_t buffer_length, uint
+   X_STATUS r = ReadInternal(buffer_guest_address, buffer_length, byte_offset, out_bytes_read,
+                             apc_context, notify_completion);
+   if (REX_DIAG_ENABLED && SaveDiagPath(path())) {
+-    REXSYS_INFO("[save] read '{}' off={} pos={} len={} -> {:#x} got={} hash={:016X} buf={:08X}",
++    REXSYS_INFO("[save] read '{}' off={} pos={} len={} -> {:#x} got={} hash={:016X} buf={:08X} file={}",
+                 path(), (int64_t)byte_offset, pos_before, buffer_length, r, *out_bytes_read,
+                 SaveDiagHash(memory()->TranslateVirtual<const uint8_t*>(buffer_guest_address),
+                              *out_bytes_read),
+-                buffer_guest_address);
++                buffer_guest_address, static_cast<const void*>(this));
+   }
+   return r;
+ }
+@@ -292,11 +300,11 @@ X_STATUS XFile::Write(uint32_t buffer_guest_address, uint32_t buffer_length, uin
+     position_ += bytes_written;
+   }
+   if (REX_DIAG_ENABLED && SaveDiagPath(path())) {
+-    REXSYS_INFO("[save] write '{}' off={} len={} -> {:#x} wrote={} hash={:016X} buf={:08X}",
++    REXSYS_INFO("[save] write '{}' off={} len={} -> {:#x} wrote={} hash={:016X} buf={:08X} file={}",
+                 path(), (int64_t)byte_offset, buffer_length, result, bytes_written,
+                 SaveDiagHash(memory()->TranslateVirtual<const uint8_t*>(buffer_guest_address),
+                              buffer_length),
+-                buffer_guest_address);
++                buffer_guest_address, static_cast<const void*>(this));
+   }
+ 
+   XIOCompletion::IONotification notify;

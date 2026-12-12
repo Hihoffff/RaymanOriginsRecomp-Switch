@@ -1,0 +1,145 @@
+From: hihoffff <hihoffff@example.invalid>
+Subject: [PATCH] VFS: keep open files alive across content unmount
+
+Closing a content root can race a guest worker reading a save. Remove
+the mount from lookup and let NtClose release the worker's handle.
+Keep the backing device alive with the file so its entry stays valid.
+
+---
+diff --git a/include/rex/filesystem/device.h b/include/rex/filesystem/device.h
+index 8edc796..cb1373a 100644
+--- a/include/rex/filesystem/device.h
++++ b/include/rex/filesystem/device.h
+@@ -20,7 +20,7 @@
+ 
+ namespace rex::filesystem {
+ 
+-class Device {
++class Device : public std::enable_shared_from_this<Device> {
+  public:
+   explicit Device(const std::string_view mount_path);
+   virtual ~Device();
+diff --git a/include/rex/filesystem/file.h b/include/rex/filesystem/file.h
+index 1f22413..44d2557 100644
+--- a/include/rex/filesystem/file.h
++++ b/include/rex/filesystem/file.h
+@@ -12,12 +12,14 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <memory>
+ #include <span>
+ 
+ #include <rex/system/xtypes.h>
+ 
+ namespace rex::filesystem {
+ 
++class Device;
+ class Entry;
+ 
+ class File {
+@@ -66,6 +68,11 @@ class File {
+   // rex::filesystem::FileAccess
+   uint32_t file_access_ = 0;
+   Entry* entry_ = nullptr;
++
++ private:
++  friend class VirtualFileSystem;
++  // Entries belong to their device, even after the mount name disappears.
++  std::shared_ptr<Device> device_owner_;
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/vfs.h b/include/rex/filesystem/vfs.h
+index 96f86fe..edb4964 100644
+--- a/include/rex/filesystem/vfs.h
++++ b/include/rex/filesystem/vfs.h
+@@ -50,7 +50,7 @@ class VirtualFileSystem {
+ 
+  private:
+   rex::thread::global_critical_region global_critical_region_;
+-  std::vector<std::unique_ptr<Device>> devices_;
++  std::vector<std::shared_ptr<Device>> devices_;
+   std::unordered_map<std::string, std::string> symlinks_;
+ 
+   bool ResolveSymbolicLink(const std::string_view path, std::string& result);
+diff --git a/include/rex/system/xam/content_manager.h b/include/rex/system/xam/content_manager.h
+index 949d185..d33b287 100644
+--- a/include/rex/system/xam/content_manager.h
++++ b/include/rex/system/xam/content_manager.h
+@@ -172,7 +172,6 @@ class ContentManager {
+ 
+   std::filesystem::path ResolveGameUserContentPath();
+   bool IsContentOpen(const XCONTENT_AGGREGATE_DATA& data) const;
+-  void CloseOpenedFilesFromContent(const std::string_view root_name);
+ 
+   // Returns the host filesystem path for an open content package, or empty.
+   std::filesystem::path GetOpenPackagePath(const std::string_view root_name) const;
+diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
+index a1b4dad..3e0d4bc 100644
+--- a/src/filesystem/virtual_file_system.cpp
++++ b/src/filesystem/virtual_file_system.cpp
+@@ -210,6 +210,8 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+     desired_access |= FileAccess::kFileReadData | FileAccess::kFileWriteData;
+   }
+ 
++  // Serialize path resolution with unmount until we hold the device.
++  auto mount_lock = global_critical_region_.Acquire();
+   // Lookup host device/parent path.
+   // If no device or parent, fail.
+   Entry* parent_entry = nullptr;
+@@ -325,10 +327,13 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+     }
+   }
+ 
+-  // Open.
++  auto device = entry->device()->weak_from_this().lock();
++  mount_lock.unlock();
+   auto result = entry->Open(desired_access, out_file);
+   if (XFAILED(result)) {
+     *out_action = FileAction::kDoesNotExist;
++  } else {
++    (*out_file)->device_owner_ = std::move(device);
+   }
+   return result;
+ }
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index 693e168..f411f7d 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -483,7 +483,8 @@ ContentManager::FindOpenPackageByData(const XCONTENT_AGGREGATE_DATA& data) {
+ ContentPackage* ContentManager::DetachPackage(
+     std::unordered_map<string::string_key_case, ContentPackage*,
+                        string::string_key_case::Hash>::iterator it) {
+-  CloseOpenedFilesFromContent(it->first.view());
++  // Unmount the name only. The guest may still be reading on another thread.
++  // NtClose owns the lifetime of each open handle.
+   ContentPackage* package = it->second;
+   open_packages_.erase(it);
+   return package;
+@@ -503,25 +504,6 @@ std::filesystem::path ContentManager::GetOpenPackagePath(const std::string_view
+   return it->second->package_path();
+ }
+ 
+-void ContentManager::CloseOpenedFilesFromContent(const std::string_view root_name) {
+-  // TODO(Gliniak): Cleanup this code to care only about handles
+-  // related to provided content
+-  const std::vector<object_ref<XFile>> all_files_handles =
+-      kernel_state_->object_table()->GetObjectsByType<XFile>(XObject::Type::File);
+-
+-  std::string resolved_path = "";
+-  kernel_state_->file_system()->FindSymbolicLink(std::string(root_name) + ':', resolved_path);
+-
+-  for (const object_ref<XFile>& file : all_files_handles) {
+-    std::string file_path = file->entry()->absolute_path();
+-    bool is_file_inside_content = rex::string::utf8_starts_with(file_path, resolved_path);
+-
+-    if (is_file_inside_content) {
+-      file->ReleaseHandle();
+-    }
+-  }
+-}
+-
+ static X_RESULT ExtractEntry(rex::filesystem::Entry* entry,
+                              const std::filesystem::path& base_path) {
+   auto dest_path = base_path / rex::to_path(rex::string::utf8_fix_path_separators(entry->path()));
